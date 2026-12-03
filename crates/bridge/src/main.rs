@@ -15,8 +15,8 @@
 //!   fetchforge-bridge print-token [--data-dir DIR]
 
 use fetchforge_engine::{
-    category_for_filename, download, generate_download_id, generate_secure_token, probe,
-    sanitize_filename, stop_reason, DownloadOptions, DownloadRecord, Status, Store,
+    finish_record, generate_secure_token, media_tools_available, plan_add, run_record,
+    stop_reason, DownloadOptions, DownloadRecord, Status, Store,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,6 +37,12 @@ struct Settings {
     max_retries: u32,
     bandwidth_kbps: Option<u64>,
     organise_by_category: bool,
+    /// Optional paths to yt-dlp / ffmpeg; None = look next to the app,
+    /// in the data folder's bin\ and on PATH (see engine tools.rs).
+    ytdlp_path: Option<String>,
+    ffmpeg_path: Option<String>,
+    /// Highest video height to pick for streams and video pages.
+    media_max_height: Option<u32>,
 }
 
 impl Default for Settings {
@@ -48,6 +54,27 @@ impl Default for Settings {
             max_retries: 3,
             bandwidth_kbps: None,
             organise_by_category: true,
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            media_max_height: None,
+        }
+    }
+}
+
+impl Settings {
+    /// Engine options built from these settings (url/filename are set
+    /// per download by `run_record`).
+    fn base_options(&self) -> DownloadOptions {
+        DownloadOptions {
+            destination_dir: PathBuf::from(&self.download_dir),
+            max_segments: self.max_segments,
+            max_retries: self.max_retries,
+            bandwidth_kbps: self.bandwidth_kbps,
+            organise_by_category: self.organise_by_category,
+            ytdlp_path: self.ytdlp_path.as_ref().map(PathBuf::from),
+            ffmpeg_path: self.ffmpeg_path.as_ref().map(PathBuf::from),
+            media_max_height: self.media_max_height,
+            ..Default::default()
         }
     }
 }
@@ -168,6 +195,27 @@ fn load_settings_with_warning(data_dir: &std::path::Path) -> (Settings, Option<S
             None => bad.push("organise_by_category"),
         },
     }
+    // Optional tool paths: null / missing = auto-detect, string = path.
+    for (key, slot) in [
+        ("ytdlp_path", &mut s.ytdlp_path),
+        ("ffmpeg_path", &mut s.ffmpeg_path),
+    ] {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) => match v.as_str() {
+                Some(p) if !p.trim().is_empty() => *slot = Some(p.trim().to_string()),
+                Some(_) => {}
+                None => bad.push(key),
+            },
+        }
+    }
+    match obj.get("media_max_height") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(v) => match v.as_u64().filter(|h| *h > 0 && *h <= 10_000) {
+            Some(h) => s.media_max_height = Some(h as u32),
+            None => bad.push("media_max_height"),
+        },
+    }
     let warning = if bad.is_empty() {
         None
     } else {
@@ -263,60 +311,20 @@ impl App {
         self: &Arc<Self>,
         url: &str,
         filename: Option<String>,
+        expected_sha256: Option<String>,
     ) -> Result<DownloadRecord, String> {
-        let clean_url = fetchforge_engine::validate_url(url)?;
-        // Probe first so we can record a real filename / size / resumability
-        // and fail fast on 404 / denied links instead of queueing a dead job.
-        let probe_opts = DownloadOptions {
-            url: clean_url.clone(),
-            ..Default::default()
-        };
-        // A web page is not a downloadable file: a YouTube watch page (or
-        // any HTML page) would otherwise be saved as a useless file named
-        // after the URL path. Refuse it here so the probe-error branch
-        // below records a Failed row with this reason.
-        let probe_result = probe(&probe_opts).and_then(|p| {
-            if p.content_type
-                .as_deref()
-                .is_some_and(|ct| ct.starts_with("text/html"))
-            {
-                Err("This link is a web page, not a downloadable file. FetchForge downloads direct file links; video pages such as YouTube are not supported yet.".to_string())
-            } else {
-                Ok(p)
-            }
-        });
-        let (filename, total, resumable) = match probe_result {
-            Ok(p) => (
-                filename
-                    .as_deref()
-                    .map(sanitize_filename)
-                    .or(p.filename.as_deref().map(sanitize_filename))
-                    .unwrap_or_else(|| "download".to_string()),
-                p.content_length,
-                p.accept_ranges,
-            ),
-            Err(e) => {
-                // Still record the failure so the user sees it, with the reason.
-                let id = generate_download_id();
-                let rec = DownloadRecord {
-                    id: id.clone(),
-                    url: clean_url.clone(),
-                    filename: filename.unwrap_or_else(|| "download".to_string()),
-                    destination: self.settings.download_dir.clone(),
-                    category: "Other".to_string(),
-                    status: Status::Failed,
-                    total_bytes: None,
-                    downloaded_bytes: 0,
-                    resumable: false,
-                    error: Some(e),
-                    created_unix: now_unix(),
-                    updated_unix: now_unix(),
-                };
-                self.store.lock().unwrap().upsert(rec.clone());
-                let _ = self.store.lock().unwrap().save();
-                return Ok(rec);
-            }
-        };
+        // Probe first (inside plan_add) so we record a real filename /
+        // size / resumability, route streams (.m3u8 / .mpd) and video
+        // pages (yt-dlp) to the media engine, and fail fast on 404 /
+        // denied links instead of queueing a dead job.
+        let rec = plan_add(url, filename, expected_sha256, &self.settings.base_options())?;
+        if rec.status == Status::Failed {
+            // Still record the failure so the user sees it, with the reason.
+            let mut store = self.store.lock().unwrap();
+            store.upsert(rec.clone());
+            let _ = store.save();
+            return Ok(rec);
+        }
         // Idempotent add (safe to run twice): if the same URL + filename
         // is already Queued or Downloading, return that job instead of
         // starting a second worker. Without this, two workers derive the
@@ -324,38 +332,22 @@ impl App {
         // test on 2026-10-26: one record reported "got 0 bytes" while
         // progress said complete). The check + insert happen under one
         // store lock so two simultaneous POSTs cannot both slip through.
-        {
-            let mut store = self.store.lock().unwrap();
-            for existing in store.all() {
-                if existing.url == clean_url
-                    && existing.filename == filename
-                    && existing.destination == self.settings.download_dir
-                    && (existing.status == Status::Queued || existing.status == Status::Downloading)
-                {
-                    return Ok(existing.clone());
-                }
+        let mut store = self.store.lock().unwrap();
+        for existing in store.all() {
+            if existing.url == rec.url
+                && existing.filename == rec.filename
+                && existing.destination == rec.destination
+                && (existing.status == Status::Queued || existing.status == Status::Downloading)
+            {
+                return Ok(existing.clone());
             }
-            let id = generate_download_id();
-            let rec = DownloadRecord {
-                id: id.clone(),
-                url: clean_url.clone(),
-                filename: filename.clone(),
-                destination: self.settings.download_dir.clone(),
-                category: category_for_filename(&filename).to_string(),
-                status: Status::Queued,
-                total_bytes: total,
-                downloaded_bytes: 0,
-                resumable,
-                error: None,
-                created_unix: now_unix(),
-                updated_unix: now_unix(),
-            };
-            store.upsert(rec.clone());
-            let _ = store.save();
-            drop(store);
-            self.spawn_worker(id);
-            Ok(rec)
         }
+        let id = rec.id.clone();
+        store.upsert(rec.clone());
+        let _ = store.save();
+        drop(store);
+        self.spawn_worker(id);
+        Ok(rec)
     }
 
     fn spawn_worker(self: &Arc<Self>, id: String) {
@@ -397,37 +389,42 @@ impl App {
             None => return Err("unknown download".to_string()),
         };
         self.set_status(id, Status::Downloading, None);
-        let opts = DownloadOptions {
-            url: rec.url.clone(),
-            destination_dir: PathBuf::from(&rec.destination),
-            filename: Some(rec.filename.clone()),
-            max_segments: self.settings.max_segments,
-            max_retries: self.settings.max_retries,
-            bandwidth_kbps: self.settings.bandwidth_kbps,
-            referer: None,
-            user_agent: None,
-            organise_by_category: self.settings.organise_by_category,
-        };
+        let base = self.settings.base_options();
         let app_id = id.to_string();
         let store_clone = &self.store;
+        // Saving the whole store on every progress tick is expensive with
+        // up to 32 connections; save at most every 500 ms.
+        let last_save = Mutex::new(std::time::Instant::now());
         let progress = |p: fetchforge_engine::Progress| {
             let mut store = store_clone.lock().unwrap();
             if let Some(r) = store.get(&app_id).cloned() {
                 let mut r = r;
                 r.downloaded_bytes = p.downloaded;
                 r.total_bytes = p.total.or(r.total_bytes);
+                r.speed_bps = p.bytes_per_sec.max(0.0) as u64;
                 r.updated_unix = now_unix();
                 store.upsert(r);
-                let _ = store.save();
+                let mut last = last_save.lock().unwrap();
+                if last.elapsed() >= std::time::Duration::from_millis(500) {
+                    *last = std::time::Instant::now();
+                    let _ = store.save();
+                }
             }
         };
-        match download(&opts, &progress, &job.paused, &job.cancelled) {
+        match run_record(&rec, &base, &progress, &job.paused, &job.cancelled) {
             Ok(final_path) => {
+                // Hash outside the store lock: it reads the whole file.
+                let mut done = rec.clone();
+                finish_record(&mut done, &final_path);
                 let mut store = self.store.lock().unwrap();
                 if let Some(mut r) = store.get(id).cloned() {
-                    r.status = Status::Completed;
-                    r.destination = final_path.to_string_lossy().to_string();
-                    r.downloaded_bytes = r.total_bytes.unwrap_or(r.downloaded_bytes);
+                    r.status = done.status;
+                    r.destination = done.destination;
+                    r.filename = done.filename;
+                    r.total_bytes = done.total_bytes;
+                    r.downloaded_bytes = done.downloaded_bytes;
+                    r.sha256 = done.sha256;
+                    r.speed_bps = 0;
                     r.error = None;
                     r.updated_unix = now_unix();
                     store.upsert(r);
@@ -458,6 +455,7 @@ impl App {
         let mut store = self.store.lock().unwrap();
         if let Some(mut r) = store.get(id).cloned() {
             r.status = status;
+            r.speed_bps = 0;
             if let Some(e) = error {
                 r.error = Some(e);
             }
@@ -472,6 +470,9 @@ impl App {
 struct AddRequest {
     url: String,
     filename: Option<String>,
+    /// Optional SHA-256 the finished file must match.
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 fn generate_token() -> String {
@@ -608,7 +609,9 @@ fn handle_connection(app: &Arc<App>, mut stream: std::net::TcpStream) {
         return;
     }
     if method == "GET" && path == "/health" {
-        let body = serde_json::json!({"app": "FetchForge", "version": env!("CARGO_PKG_VERSION"), "bridge": true});
+        // Tool availability only (booleans), never local paths.
+        let (ytdlp, ffmpeg) = media_tools_available(&app.settings.base_options());
+        let body = serde_json::json!({"app": "FetchForge", "version": env!("CARGO_PKG_VERSION"), "bridge": true, "ytdlp": ytdlp, "ffmpeg": ffmpeg});
         let _ = stream.write_all(http_response(200, &body.to_string()).as_bytes());
         return;
     }
@@ -739,7 +742,7 @@ fn handle_connection(app: &Arc<App>, mut stream: std::net::TcpStream) {
     if method == "POST" && path == "/downloads" {
         let req: Result<AddRequest, _> = serde_json::from_str(&body);
         match req {
-            Ok(r) => match app.add_download(&r.url, r.filename) {
+            Ok(r) => match app.add_download(&r.url, r.filename, r.sha256) {
                 Ok(rec) => {
                     let b = serde_json::to_string(&rec).unwrap();
                     let _ = stream.write_all(http_response(201, &b).as_bytes());
@@ -831,7 +834,7 @@ fn native_host(app: &Arc<App>) {
                     .get("filename")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                match app.add_download(url, filename) {
+                match app.add_download(url, filename, None) {
                     Ok(rec) => serde_json::json!({"type": "added", "download": rec}),
                     Err(e) => serde_json::json!({"type": "error", "error": e}),
                 }

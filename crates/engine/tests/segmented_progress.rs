@@ -67,6 +67,7 @@ fn segmented_progress_rises_while_downloading() {
         referer: None,
         user_agent: None,
         organise_by_category: false,
+        ..Default::default()
     };
     let path =
         download(&opts, &progress, &paused, &cancelled).expect("segmented download should succeed");

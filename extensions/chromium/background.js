@@ -80,6 +80,12 @@ async function sendViaNative(url, filename) {
   if (resp && resp.type === "error") throw new Error(resp.error);
   return true;
 }
+// App only (native host, then bridge); no browser-downloader fallback.
+async function sendToApp(url, filename) {
+  if (!/^https?:\/\//i.test(url)) return false;
+  try { return await sendViaNative(url, filename); } catch (_) { /* host not installed */ }
+  try { return await sendViaBridge(url, filename); } catch (_) { return false; }
+}
 async function sendDownload(url, filename) {
   if (!/^https?:\/\//i.test(url)) return false;
   try { return await sendViaNative(url, filename); } catch (_) { /* host not installed */ }
@@ -92,9 +98,17 @@ async function sendDownload(url, filename) {
 api.runtime.onInstalled.addListener(() => {
   try {
     api.contextMenus.create({ id: "fetchforge-download", title: "Download with FetchForge", contexts: ["link", "video", "audio"] });
+    // Video pages (YouTube etc.) go to yt-dlp in the app, if installed.
+    api.contextMenus.create({ id: "fetchforge-page", title: "Download video on this page with FetchForge", contexts: ["page"] });
   } catch (_) { /* already created on a service-worker restart */ }
 });
 api.contextMenus.onClicked.addListener((info) => {
+  if (info.menuItemId === "fetchforge-page") {
+    // Never fall back to the browser downloader for a page URL: that
+    // would just save the HTML page.
+    if (info.pageUrl) sendToApp(info.pageUrl);
+    return;
+  }
   const url = info.linkUrl || info.srcUrl;
   if (url) sendDownload(url);
 });
@@ -124,8 +138,94 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }).catch(() => sendResponse({ ok: false, error: "bridge not reachable" }));
     return true;
   }
+  if (msg && msg.type === "sendToApp") {
+    sendToApp(msg.url, msg.filename).then((ok) => sendResponse({ ok }));
+    return true;
+  }
+  if (msg && msg.type === "listMedia") {
+    Promise.all([readMedia(msg.tabId), hasMediaPerms()])
+      .then(([media, enabled]) => sendResponse({ media, enabled }))
+      .catch(() => sendResponse({ media: [], enabled: false }));
+    return true;
+  }
   if (msg && msg.type === "checkBridge") {
     fetch(BRIDGE + "/health").then((r) => sendResponse({ bridge: r.ok })).catch(() => sendResponse({ bridge: false }));
     return true;
   }
 });
+
+// ---- Media detection (ported from Zing's media sniffer, MIT) ----
+// Off by default. When the user turns on "Detect videos" in the popup,
+// the browser asks for the optional webRequest + all-sites permission.
+// Only URLs that look like HLS (.m3u8) or DASH (.mpd) manifests are
+// remembered, per tab, in session storage (cleared when the browser
+// closes, when the tab navigates and when it closes). Nothing is sent
+// anywhere unless the user clicks Download for one of them.
+const MEDIA_PERMS = { permissions: ["webRequest"], origins: ["<all_urls>"] };
+const MAX_PER_TAB = 20;
+const sessionArea = (api.storage && api.storage.session) || null;
+const memoryMedia = {};
+async function readMedia(tabId) {
+  const key = "media:" + tabId;
+  if (!sessionArea) return memoryMedia[key] || [];
+  const s = await callApi((...a) => sessionArea.get(...a), key);
+  return (s && s[key]) || [];
+}
+async function writeMedia(tabId, list) {
+  const key = "media:" + tabId;
+  if (!sessionArea) { memoryMedia[key] = list; return; }
+  await callApi((...a) => sessionArea.set(...a), { [key]: list });
+}
+async function clearMedia(tabId) {
+  const key = "media:" + tabId;
+  if (!sessionArea) { delete memoryMedia[key]; return; }
+  try { await callApi((...a) => sessionArea.remove(...a), key); } catch (_) {}
+}
+function mediaKind(url, contentType) {
+  const path = url.split(/[?#]/)[0].toLowerCase();
+  const ct = (contentType || "").toLowerCase();
+  if (path.endsWith(".m3u8") || ct.includes("mpegurl")) return "HLS";
+  if (path.endsWith(".mpd") || ct.includes("dash+xml")) return "DASH";
+  return null;
+}
+async function rememberMedia(details) {
+  if (details.tabId < 0 || !/^https?:\/\//i.test(details.url)) return;
+  let ct = "";
+  for (const h of details.responseHeaders || []) {
+    if (h.name && h.name.toLowerCase() === "content-type") ct = h.value || "";
+  }
+  const kind = mediaKind(details.url, ct);
+  if (!kind) return;
+  const list = await readMedia(details.tabId);
+  if (list.some((m) => m.url === details.url)) return;
+  list.push({ url: details.url, kind, at: Date.now() });
+  while (list.length > MAX_PER_TAB) list.shift();
+  await writeMedia(details.tabId, list);
+}
+function onMediaHeaders(details) { rememberMedia(details).catch(() => {}); }
+async function hasMediaPerms() {
+  try { return await callApi((...a) => api.permissions.contains(...a), MEDIA_PERMS); }
+  catch (_) { return false; }
+}
+async function startSniffer() {
+  if (!(await hasMediaPerms()) || !api.webRequest) return false;
+  if (!api.webRequest.onHeadersReceived.hasListener(onMediaHeaders)) {
+    api.webRequest.onHeadersReceived.addListener(
+      onMediaHeaders,
+      { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] },
+      ["responseHeaders"]
+    );
+  }
+  return true;
+}
+startSniffer();
+if (api.permissions && api.permissions.onAdded) api.permissions.onAdded.addListener(() => { startSniffer(); });
+if (api.permissions && api.permissions.onRemoved) {
+  api.permissions.onRemoved.addListener(() => {
+    if (api.webRequest && api.webRequest.onHeadersReceived.hasListener(onMediaHeaders)) {
+      api.webRequest.onHeadersReceived.removeListener(onMediaHeaders);
+    }
+  });
+}
+api.tabs.onRemoved.addListener((tabId) => { clearMedia(tabId); });
+api.tabs.onUpdated.addListener((tabId, info) => { if (info.status === "loading" && info.url) clearMedia(tabId); });

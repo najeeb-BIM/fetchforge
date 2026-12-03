@@ -15,6 +15,7 @@
   <section class="add">
     <input id="url" type="url" placeholder="Paste a download link (http / https)">
     <input id="filename" type="text" placeholder="Filename (optional)">
+    <input id="sha256" type="text" placeholder="SHA-256 (optional)" size="18" spellcheck="false">
     <button id="addBtn">Download</button>
   </section>
   <section class="controls">
@@ -164,7 +165,10 @@ async function refresh() {
       // textContent only: filenames and server error strings are untrusted
       // and must never be parsed as HTML (a file named <img src=x onerror=…>
       // used to be injected via innerHTML before this fix).
-      const tdName = document.createElement("td"); tdName.textContent = d.filename;
+      const tdName = document.createElement("td");
+      const kindTag = { hls: " [HLS]", dash: " [DASH]", page: " [video page]" }[d.media_kind] || "";
+      tdName.textContent = d.filename + kindTag;
+      if (d.sha256) tdName.title = "SHA-256: " + d.sha256;
       const tdCat = document.createElement("td"); tdCat.textContent = d.category;
       const tdStatus = document.createElement("td");
       tdStatus.textContent = d.status + (d.error ? " - " + d.error : "");
@@ -174,7 +178,8 @@ async function refresh() {
       tdProg.appendChild(prog);
       tdProg.appendChild(document.createTextNode(
         ` ${pct}% (${fmtBytes(d.downloaded_bytes)} / ${d.total_bytes ? fmtBytes(d.total_bytes) : "?"})`));
-      const tdSpeed = document.createElement("td"); tdSpeed.textContent = "-";
+      const tdSpeed = document.createElement("td");
+      tdSpeed.textContent = d.status === "downloading" && d.speed_bps ? fmtBytes(d.speed_bps) + "/s" : "-";
       const td = document.createElement("td");
       tr.append(tdName, tdCat, tdStatus, tdProg, tdSpeed, td);
       for (const [label, action] of [["Pause", "pause"], ["Resume", "resume"], ["Cancel", "cancel"]]) {
@@ -208,11 +213,12 @@ document.getElementById("filter").onchange = refresh;
 document.getElementById("addBtn").onclick = async () => {
   const url = document.getElementById("url").value.trim();
   const filename = document.getElementById("filename").value.trim() || undefined;
+  const sha256 = document.getElementById("sha256").value.trim() || undefined;
   if (!url) return;
   const btn = document.getElementById("addBtn");
   setBusy(btn, true, "Adding…");
   try {
-    await api("/downloads", "POST", { url, filename });
+    await api("/downloads", "POST", { url, filename, sha256 });
     clearError();
     setStatus("Added.");
     refresh();

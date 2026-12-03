@@ -23,6 +23,30 @@ browsing history, download history, or user data leaves the machine.
   desktop shortcuts, native-host registration, clean uninstall with an
   explicit choice about user data. Portable zip too.
 
+## Features ported from Zing
+
+Several engine features were ported from [Zing](https://github.com/dxniyvl/Zing)
+(MIT, see `THIRD_PARTY_NOTICES.md`):
+
+- **Up to 32 connections with work stealing**: an idle connection takes over
+  half of the slowest unfinished segment.
+- **Segmented pause / resume**: a checkpoint (`<file>.part.segments.json`) is
+  saved every 500 ms and on pause, so a multi-connection download continues
+  where it stopped instead of starting over.
+- **SHA-256** of every finished file, plus an optional expected hash.
+- **HLS** (best quality or a height cap, separate audio, fMP4, byte ranges,
+  clear AES-128, parallel segments, resume) and **DASH** (templates,
+  timelines, segment lists), from the app, the bridge and the extension.
+- **Video pages** such as YouTube through yt-dlp, and lossless merging through
+  ffmpeg. Both are optional: put `yt-dlp.exe` and `ffmpeg.exe` in a `tools`
+  folder next to `FetchForge.exe` (or in `%LOCALAPPDATA%\FetchForge\bin`, or on
+  PATH, or set `ytdlp_path` / `ffmpeg_path` in `settings.json`).
+- **Extension**: "Download video on this page" and optional HLS / DASH
+  detection on the current tab (off until you turn it on in the popup).
+
+DRM (Widevine, PlayReady, FairPlay, SAMPLE-AES, DASH ContentProtection) is
+detected and refused, never bypassed.
+
 ## Quick start (developer, any OS for engine/bridge)
 
 ```bash

@@ -6,9 +6,10 @@ use std::path::PathBuf;
 /// Persistent download record. Stored as JSON, one file per user profile,
 /// so state survives app restarts and crashes (a `.part` file + this record
 /// is enough to resume).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
+    #[default]
     Queued,
     Downloading,
     Paused,
@@ -17,7 +18,7 @@ pub enum Status {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DownloadRecord {
     pub id: String,
     pub url: String,
@@ -31,6 +32,24 @@ pub struct DownloadRecord {
     pub error: Option<String>,
     pub created_unix: u64,
     pub updated_unix: u64,
+    /// "hls", "dash" or "page" (yt-dlp) for media; None for a plain file.
+    /// Every field below is optional on disk, so older downloads.json
+    /// files still load unchanged.
+    #[serde(default)]
+    pub media_kind: Option<String>,
+    /// True when the user gave no name and the engine picks one (yt-dlp
+    /// uses the video title); `filename` is then only a display label.
+    #[serde(default)]
+    pub auto_name: bool,
+    /// SHA-256 of the finished file (hex), filled in after completion.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// Optional SHA-256 the user expects; the download fails on mismatch.
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    /// Current speed in bytes per second while downloading.
+    #[serde(default)]
+    pub speed_bps: u64,
 }
 
 pub struct Store {
@@ -316,6 +335,7 @@ mod tests {
             error: None,
             created_unix: now,
             updated_unix: now,
+            ..Default::default()
         });
         s.save().unwrap();
         let mut s2 = Store::load(path);
@@ -337,6 +357,7 @@ mod tests {
             error: None,
             created_unix: 1_700_000_000,
             updated_unix: 1_700_000_000,
+            ..Default::default()
         }
     }
 

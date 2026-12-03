@@ -60,14 +60,25 @@ malicious page tricking the extension into sending a dangerous URL.
   result is joined under the download directory only. No path
   traversal is possible through a filename or a redirect.
 - **No execution.** Downloaded files are never executed, opened, or
-  launched by the app. The user opens them themselves.
+  launched by the app. The user opens them themselves. The only
+  programs FetchForge runs are a user-installed `ffmpeg` / `yt-dlp`:
+  the file must be named exactly `ffmpeg.exe` / `yt-dlp.exe` (a `.bat`
+  or `.cmd` is rejected), arguments are passed without a shell, the URL
+  always comes after `--`, and pause / cancel kill the process tree.
 - **No credential harvesting.** The extension does not read cookies,
   passwords, or history. Its permissions are contextMenus, downloads
-  (fallback only), and storage (token). It never sends browsing data
-  anywhere; the bridge never contacts a third-party server.
-- **No DRM bypass.** HLS with `EXT-X-KEY` and DASH with
-  `ContentProtection` are refused with a plain explanation. No
-  paywall, sign-in, or access control is bypassed.
+  (fallback only), storage (token) and activeTab (the current tab's
+  address, only when the user clicks "Download video on this page").
+  Media detection is optional: `webRequest` + all-sites access are
+  requested only when the user ticks "Detect videos", can be removed
+  by unticking it, and only HLS / DASH manifest URLs are kept, per tab,
+  in session storage. It never sends browsing data anywhere; the bridge
+  never contacts a third-party server.
+- **No DRM bypass.** Widevine, PlayReady, FairPlay, SAMPLE-AES and DASH
+  `ContentProtection` are refused with a plain explanation. HLS
+  `METHOD=AES-128` with a key the site serves to every player is
+  transport encryption, not DRM, and is decrypted. No paywall,
+  sign-in, or access control is bypassed.
 - **Local data only.** History and settings live in
   `%LOCALAPPDATA%\FetchForge` (Windows) / `~/.local/share/fetchforge`
   (Linux dev). Nothing is uploaded.

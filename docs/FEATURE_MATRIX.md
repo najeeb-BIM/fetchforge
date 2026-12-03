@@ -2,13 +2,15 @@
 
 Status key: DONE = implemented and tested as noted in TEST_REPORT.md.
 PARTIAL = implemented but with a stated limit. NOT YET = not in v0.1.0.
+DONE (CI) = added with the Zing feature port; covered by unit/integration
+tests in `.github/workflows/ci.yml` (Linux), not yet checked by hand on Windows.
 
 ## Desktop app
 
 | Feature | Status | Note |
 |---|---|---|
 | Dashboard: active / queued / completed / failed | DONE | Tauri UI + bridge list API |
-| Progress, % , size, speed | PARTIAL | Engine reports bytes/sec; UI shows progress/size, speed column is a placeholder in the Tauri UI (bridge progress API carries bytes, UI refreshes every 2 s) |
+| Progress, % , size, speed | DONE (CI) | Records carry `speed_bps`; the Speed column shows it while downloading |
 | Pause / resume / cancel / retry | DONE* | *Retry = re-add; in-app retry button is not yet wired. Pause/resume proven for single-stream (see TEST_REPORT) |
 | Remove, search, filter, sort | PARTIAL | Search + status filter in UI; remove/sort not yet in UI |
 | Queue + max simultaneous | DONE | Bridge gate, default 3; FIFO |
@@ -29,10 +31,12 @@ PARTIAL = implemented but with a stated limit. NOT YET = not in v0.1.0.
 | Large files | DONE | 5 MiB segmented test passed; streaming, no whole-file buffering |
 | Range resume (single-stream) | DONE | Proven by pause/resume test, hash-verified |
 | Segmented downloads | DONE | 4 segments, Range-checked (206 required) |
-| Segmented pause/resume | PARTIAL | Paused segmented download restarts cleanly; never corrupt, but re-downloads |
+| Segmented pause/resume | DONE (CI) | Per-segment checkpoint `<file>.part.segments.json` every 500 ms and on pause; resume continues every segment (tests/segmented_resume.rs) |
+| Up to 32 connections + work stealing | DONE (CI) | `max_segments` 2..32; an idle connection takes over half of the largest unfinished segment (segplan.rs, from Zing) |
+| Shared bandwidth limit | DONE (CI) | One limit per download shared by all its connections (was split by 4) |
 | Retries with backoff | DONE | Configurable, exponential up to 16 s |
 | Timeouts, interrupted recovery | DONE | Connect 30 s, total 120 s |
-| Integrity check | PARTIAL | Length verified against Content-Length; no checksum unless server supplies one |
+| Integrity check | DONE (CI) | Length check, SHA-256 of every finished file stored in the record, optional expected SHA-256 (mismatch -> `.sha256-mismatch`, not completed) |
 | Safe temp files, atomic finish | DONE | `.part` + rename |
 | Filename from headers/URL, Unicode, Windows rules | DONE | Unit-tested |
 | Non-Range server fallback | DONE | Restarts honestly, never claims resume |
@@ -55,8 +59,11 @@ PARTIAL = implemented but with a stated limit. NOT YET = not in v0.1.0.
 | Feature | Status | Note |
 |---|---|---|
 | Direct MP4/WebM/etc. links | DONE | Ordinary engine downloads |
-| HLS clear playlists | PARTIAL | Engine function works; not yet exposed via bridge/UI |
-| DASH | NOT YET | Refuses DRM/unsupported shapes honestly; no segment assembly |
+| HLS | DONE (CI) | Exposed via app, bridge and extension. Best variant (or `media_max_height`), separate audio, fMP4 init, byte ranges, clear AES-128, parallel segments, segment-level resume. Live playlists refused |
+| DASH | DONE (CI) | SegmentTemplate ($Number$/$Time$, SegmentTimeline), SegmentList, single-file. Best video + audio, muxed with ffmpeg. Live and multi-period refused |
+| Video pages (YouTube etc.) | DONE (CI, fake yt-dlp) | Uses a user-installed yt-dlp (`tools\yt-dlp.exe` next to the app, data folder `bin\`, PATH, or `ytdlp_path`). Pause/resume/cancel kill the process tree. NOT tested against live sites here |
+| ffmpeg muxing | DONE (CI) | User-installed ffmpeg, `-c copy` only (lossless); `.ts` remuxed to `.mp4` when available |
+| Extension media detection | PARTIAL | Optional permission, off by default; lists HLS/DASH seen on the tab. Not tested in a real browser here |
 | DRM / paywall bypass | NEVER | Refused by design |
 
 ## Packaging

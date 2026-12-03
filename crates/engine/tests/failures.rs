@@ -42,6 +42,7 @@ fn opts(url: &str, dir: &std::path::Path) -> DownloadOptions {
         referer: None,
         user_agent: None,
         organise_by_category: false,
+        ..Default::default()
     }
 }
 

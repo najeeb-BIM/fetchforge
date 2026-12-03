@@ -1,0 +1,35 @@
+name: CI
+# Fast checks on every push and pull request: engine + bridge build and
+# tests on Linux (the loopback test server needs python3, which the
+# runner has), plus the repository's Linux-verifiable shell checks.
+# The Windows app, installer and portable zip are built by
+# windows-build.yml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build engine and bridge
+        run: cargo build -p fetchforge-engine -p fetchforge-bridge
+      - name: Clippy
+        run: cargo clippy -p fetchforge-engine -p fetchforge-bridge --all-targets
+      - name: Tests
+        run: cargo test -p fetchforge-engine -p fetchforge-bridge
+      - name: Extension and UI scripts parse
+        run: |
+          for f in extensions/*/background.js extensions/*/popup.js apps/desktop/src/app.js; do
+            node --check "$f"
+          done
+          for f in extensions/*/manifest.json; do python3 -m json.tool "$f" > /dev/null; done
+      - name: Repository checks
+        run: |
+          bash tests/build_manifest_check.sh
+          bash tests/build_no_bundle_check.sh

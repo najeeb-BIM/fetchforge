@@ -176,6 +176,21 @@ impl Plan {
         s.reserved = s.committed;
     }
 
+    /// Give a segment back (its connection gave up): unwritten
+    /// reservations are dropped and any worker may claim it again.
+    pub fn release(&mut self, idx: usize) {
+        let s = &mut self.segs[idx];
+        s.reserved = s.committed;
+        s.owner = None;
+    }
+
+    /// Release every unfinished segment (before a new round of workers).
+    pub fn release_all(&mut self) {
+        for i in 0..self.segs.len() {
+            self.release(i);
+        }
+    }
+
     /// Current inclusive end of segment `idx` and its resume position.
     pub fn range(&self, idx: usize) -> (u64, u64) {
         let s = &self.segs[idx];
@@ -266,6 +281,21 @@ mod tests {
         assert!(Plan::from_checkpoint(999, &cp).is_none());
         assert!(Plan::from_checkpoint(1000, &[(0, 999, 1001)]).is_none());
         assert!(Plan::from_checkpoint(1000, &[]).is_none());
+    }
+
+    #[test]
+    fn released_segment_is_claimed_again() {
+        let mut p = Plan::new(100, 2);
+        let a = p.claim(0).unwrap();
+        let b = p.claim(1).unwrap();
+        let (o, n) = p.reserve(a, 30);
+        p.commit(a, o + 10);
+        let _ = n;
+        p.release(a);
+        let (o, n) = p.reserve(b, 50);
+        p.commit(b, o + n);
+        assert_eq!(p.claim(1), Some(a));
+        assert_eq!(p.range(a), (10, 49));
     }
 
     #[test]

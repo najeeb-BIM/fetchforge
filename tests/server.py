@@ -3,11 +3,12 @@
 Serves deterministic files with Range support, plus a tiny HLS playlist.
 Usage: python3 tests/server.py <root_dir> <port>
 """
-import os, sys, re, time
+import os, sys, re, time, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = sys.argv[1]
 PORT = int(sys.argv[2])
+LIMIT = threading.Semaphore(2)
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -31,6 +32,21 @@ class H(BaseHTTPRequestHandler):
             if not head_only:
                 self.wfile.write(body)
             return
+        # Connection-limited endpoint: like many real servers, only two
+        # requests are answered at a time; any extra connection gets no
+        # response at all for 45 s (it simply stalls), then is closed.
+        if path == "/limited.bin" and not head_only and self.headers.get("Range"):
+            if not LIMIT.acquire(blocking=False):
+                time.sleep(45)
+                self.close_connection = True
+                return
+            try:
+                self._serve("/limited-data.bin")
+            finally:
+                LIMIT.release()
+            return
+        if path == "/limited.bin":
+            path = "/limited-data.bin"
         # Slow endpoint: same file as slow.bin, streamed in 16 KiB chunks
         # with a delay, so pause/resume can be exercised deterministically.
         slow = path == "/slow.bin"

@@ -161,14 +161,19 @@ pub enum StopReason {
 }
 
 pub(crate) fn client(opts: &DownloadOptions) -> Result<Client, String> {
+    client_with_timeout(opts, Duration::from_secs(120))
+}
+
+/// `timeout` applies to each connect, read and write operation.
+fn client_with_timeout(opts: &DownloadOptions, timeout: Duration) -> Result<Client, String> {
     Client::builder()
         .user_agent(
             opts.user_agent
                 .clone()
                 .unwrap_or_else(|| "FetchForge/0.1".to_string()),
         )
-        .timeout(Duration::from_secs(120))
-        .connect_timeout(Duration::from_secs(30))
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(30).min(timeout))
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
@@ -768,62 +773,93 @@ fn download_segmented(
     // One shared budget for all connections of this download.
     let limiter = Mutex::new(Limiter::new(opts.bandwidth_kbps));
     let abort = AtomicBool::new(false);
-    let done = AtomicBool::new(false);
     let mut first_error: Option<String> = None;
     let started = Instant::now();
-    std::thread::scope(|scope| {
-        // Aggregate progress every 100 ms and a checkpoint every 500 ms,
-        // so the UI shows a rising total while segments run and a crash
-        // loses at most half a second of progress.
-        let reporter = scope.spawn(|| {
-            let mut tick = 0u32;
-            while !done.load(Ordering::Relaxed) {
-                let dl = downloaded.load(Ordering::Relaxed);
-                let secs = started.elapsed().as_secs_f64().max(0.001);
-                progress(Progress {
-                    downloaded: dl,
-                    total: Some(total),
-                    bytes_per_sec: dl.saturating_sub(initial_done) as f64 / secs,
-                });
-                tick += 1;
-                if tick.is_multiple_of(5) {
-                    let snapshot = plan.lock().unwrap().clone();
-                    save_seg_checkpoint(part_path, probe, &snapshot);
+    // A connection that stalls or drops gives its segment back (see
+    // segment_worker); working connections take it over, and if they had
+    // already finished, the next round starts fresh connections for what
+    // is left. Rounds continue while they make progress.
+    let last_transient: Mutex<Option<String>> = Mutex::new(None);
+    loop {
+        let before_round = plan.lock().unwrap().done_bytes();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Aggregate progress every 100 ms and a checkpoint every 500 ms,
+            // so the UI shows a rising total while segments run and a crash
+            // loses at most half a second of progress.
+            let reporter = scope.spawn(|| {
+                let mut tick = 0u32;
+                while !done.load(Ordering::Relaxed) {
+                    let dl = downloaded.load(Ordering::Relaxed);
+                    let secs = started.elapsed().as_secs_f64().max(0.001);
+                    progress(Progress {
+                        downloaded: dl,
+                        total: Some(total),
+                        bytes_per_sec: dl.saturating_sub(initial_done) as f64 / secs,
+                    });
+                    tick += 1;
+                    if tick.is_multiple_of(5) {
+                        let snapshot = plan.lock().unwrap().clone();
+                        save_seg_checkpoint(part_path, probe, &snapshot);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+            });
+            let mut handles = Vec::new();
+            for w in 0..workers {
+                let plan = &plan;
+                let downloaded = &downloaded;
+                let limiter = &limiter;
+                let abort = &abort;
+                let last_transient = &last_transient;
+                handles.push(scope.spawn(move || {
+                    segment_worker(
+                        w,
+                        opts,
+                        probe,
+                        part_path,
+                        total,
+                        plan,
+                        downloaded,
+                        limiter,
+                        paused,
+                        cancelled,
+                        abort,
+                        last_transient,
+                    )
+                }));
             }
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if first_error.is_none() && e != "__PAUSED__" && e != "__CANCELLED__" {
+                            first_error = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_error.is_none() {
+                            first_error = Some("A download segment thread failed".to_string());
+                        }
+                    }
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            let _ = reporter.join();
         });
-        let mut handles = Vec::new();
-        for w in 0..workers {
-            let plan = &plan;
-            let downloaded = &downloaded;
-            let limiter = &limiter;
-            let abort = &abort;
-            handles.push(scope.spawn(move || {
-                segment_worker(
-                    w, opts, probe, part_path, total, plan, downloaded, limiter, paused,
-                    cancelled, abort,
-                )
-            }));
+        let p = plan.lock().unwrap();
+        if first_error.is_some()
+            || p.is_complete()
+            || paused.load(Ordering::Relaxed)
+            || cancelled.load(Ordering::Relaxed)
+            || p.done_bytes() == before_round
+        {
+            break;
         }
-        for h in handles {
-            match h.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_error.is_none() && e != "__PAUSED__" && e != "__CANCELLED__" {
-                        first_error = Some(e);
-                    }
-                }
-                Err(_) => {
-                    if first_error.is_none() {
-                        first_error = Some("A download segment thread failed".to_string());
-                    }
-                }
-            }
-        }
-        done.store(true, Ordering::Relaxed);
-        let _ = reporter.join();
-    });
+        drop(p);
+        // Fresh owners for the next round.
+        plan.lock().unwrap().release_all();
+    }
     let plan = plan.into_inner().unwrap_or_else(|p| p.into_inner());
     if cancelled.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(part_path);
@@ -841,6 +877,20 @@ fn download_segmented(
     if paused.load(Ordering::Relaxed) && !plan.is_complete() {
         save_seg_checkpoint(part_path, probe, &plan);
         return Err("__PAUSED__".to_string());
+    }
+    if !plan.is_complete() {
+        if let Some(e) = last_transient
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            // Network trouble, not bad data: keep what is on disk so
+            // Resume continues from the checkpoint instead of from zero.
+            save_seg_checkpoint(part_path, probe, &plan);
+            return Err(format!(
+                "Download stopped by a network problem ({e}). {} of {total} bytes are saved; press Resume to continue.",
+                plan.done_bytes()
+            ));
+        }
     }
     let actual = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
     if !plan.is_complete() || actual != total {
@@ -885,8 +935,11 @@ fn segment_worker(
     paused: &AtomicBool,
     cancelled: &AtomicBool,
     abort: &AtomicBool,
+    last_transient: &Mutex<Option<String>>,
 ) -> Result<(), String> {
-    let c = client(opts)?;
+    // 30 s per read: a connection the server never feeds (many servers
+    // allow only a few connections per client) is noticed quickly.
+    let c = client_with_timeout(opts, Duration::from_secs(30))?;
     // P02: a segment worker must never write through a symlink planted
     // mid-download. Removing it here would corrupt the other segments,
     // so fail instead; the caller deletes the part file on any error.
@@ -918,7 +971,17 @@ fn segment_worker(
         for attempt in 0..=opts.max_retries {
             if attempt > 0 {
                 plan.lock().unwrap().rewind(idx);
-                std::thread::sleep(Duration::from_secs(1 << attempt.min(4)));
+                // Back off, but react to pause / cancel at once.
+                let until = Instant::now() + Duration::from_secs(1 << attempt.min(4));
+                while Instant::now() < until {
+                    if abort.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Err(r) = check_stop(paused, cancelled) {
+                        return Err(sentinel(r));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
             match fetch_segment(
                 &c, opts, probe, &mut file, total, idx, plan, downloaded, limiter, paused,
@@ -937,10 +1000,30 @@ fn segment_worker(
             }
         }
         if !finished {
+            // A network failure (stall, timeout, refused connection, 429 /
+            // 5xx) is not fatal: give the segment back so another
+            // connection (or the next round) finishes it. A wrong or
+            // malformed response (F01) always stops the download.
+            if is_transient(&last_err) {
+                eprintln!("FetchForge: one connection gave up ({last_err}); another connection will continue its part.");
+                plan.lock().unwrap().release(idx);
+                *last_transient.lock().unwrap() = Some(last_err);
+                return Ok(());
+            }
             abort.store(true, Ordering::Relaxed);
             return Err(last_err);
         }
     }
+}
+
+/// Errors a different connection may well not hit (see segment_worker).
+fn is_transient(e: &str) -> bool {
+    e.starts_with("Connection timed out")
+        || e.starts_with("Could not connect")
+        || e.starts_with("Network error")
+        || e.starts_with("Read failed")
+        || e.contains("(429)")
+        || e.starts_with("Server error (")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -962,6 +1045,7 @@ fn fetch_segment(
     if start > end {
         return Ok(());
     }
+    check_stop(paused, cancelled).map_err(sentinel)?;
     let mut req = c
         .get(&probe.final_url)
         .header(RANGE, format!("bytes={start}-{end}"));
@@ -974,7 +1058,11 @@ fn fetch_segment(
         req = req.header("Referer", r.clone());
     }
     let mut resp = req.send().map_err(|e| friendly_net_error(&e))?;
-    if resp.status().as_u16() != 206 {
+    let code = resp.status().as_u16();
+    if code == 429 || (500..600).contains(&code) {
+        return Err(http_error(code));
+    }
+    if code != 206 {
         return Err(format!(
             "Server did not send the requested part of this download (HTTP {} instead of the requested range). The download was stopped and will not be marked as completed.",
             resp.status()

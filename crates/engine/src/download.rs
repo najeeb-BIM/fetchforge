@@ -786,7 +786,7 @@ fn download_segmented(
                     bytes_per_sec: dl.saturating_sub(initial_done) as f64 / secs,
                 });
                 tick += 1;
-                if tick % 5 == 0 {
+                if tick.is_multiple_of(5) {
                     let snapshot = plan.lock().unwrap().clone();
                     save_seg_checkpoint(part_path, probe, &snapshot);
                 }

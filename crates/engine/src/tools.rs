@@ -2,9 +2,11 @@
 //! pages such as YouTube). Both are optional; FetchForge never downloads
 //! or runs them unless the user installed them. Lookup order, following
 //! Zing's tools manager (MIT, github.com/dxniyvl/Zing):
-//!   1. an explicit path (settings), 2. `FETCHFORGE_FFMPEG` /
-//!   `FETCHFORGE_YTDLP`, 3. `tools\` next to the FetchForge executable,
-//!   4. `bin\` in the FetchForge data folder, 5. PATH.
+//! 1. an explicit path (settings),
+//! 2. `FETCHFORGE_FFMPEG` / `FETCHFORGE_YTDLP`,
+//! 3. `tools\` next to the FetchForge executable,
+//! 4. `bin\` in the FetchForge data folder,
+//! 5. PATH.
 //!
 //! Safety rules for running them:
 //! * only an executable whose file name is exactly `ffmpeg[.exe]` /

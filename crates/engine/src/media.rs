@@ -92,6 +92,9 @@ const NO_YTDLP: &str = "This link is a web page, not a file. To download videos 
 const NEED_FFMPEG: &str = "This stream has separate video and audio tracks. Put ffmpeg.exe in the 'tools' folder next to FetchForge (or set its path in settings) so FetchForge can combine them without re-encoding.";
 const MAX_TEXT: usize = 32 * 1024 * 1024;
 
+/// AES-128 key and IV for one segment.
+type KeyIv = ([u8; 16], [u8; 16]);
+
 fn resolve(base: &str, rel: &str) -> Result<String, String> {
     let joined = url::Url::parse(base)
         .and_then(|b| b.join(rel.trim()))
@@ -242,7 +245,7 @@ fn key_for(
     key: Option<&hls::Key>,
     sequence: u64,
     cache: &mut HashMap<String, [u8; 16]>,
-) -> Result<Option<([u8; 16], [u8; 16])>, String> {
+) -> Result<Option<KeyIv>, String> {
     let Some(key) = key else {
         return Ok(None);
     };

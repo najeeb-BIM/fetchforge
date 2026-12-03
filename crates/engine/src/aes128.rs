@@ -177,7 +177,7 @@ pub fn decrypt_aes_128_cbc_pkcs7(
     key: &[u8; 16],
     iv: &[u8; 16],
 ) -> Result<Vec<u8>, String> {
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
         return Err(format!(
             "AES-128 segment length {} is not a non-empty multiple of 16 bytes",
             ciphertext.len()
@@ -186,9 +186,9 @@ pub fn decrypt_aes_128_cbc_pkcs7(
     let round_keys = expand_key_128(key);
     let mut out = Vec::with_capacity(ciphertext.len());
     let mut prev = *iv;
-    for chunk in ciphertext.chunks_exact(16) {
-        let mut block = [0u8; 16];
-        block.copy_from_slice(chunk);
+    let (blocks, _) = ciphertext.as_chunks::<16>();
+    for block in blocks {
+        let block = *block;
         let mut plain = decrypt_block(&block, &round_keys);
         for i in 0..16 {
             plain[i] ^= prev[i];

@@ -53,6 +53,7 @@ fn try_download(
         referer: None,
         user_agent: None,
         organise_by_category: false,
+        ..Default::default()
     };
     download(&opts, &progress, &paused, &cancelled)
 }

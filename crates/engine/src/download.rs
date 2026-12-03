@@ -1,6 +1,7 @@
 use crate::filename::{
     filename_from_content_disposition, filename_from_url, sanitize_filename, unique_path,
 };
+use crate::segplan::Plan;
 use crate::validate::validate_url;
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, RANGE};
@@ -8,7 +9,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -102,14 +103,27 @@ pub struct DownloadOptions {
     pub destination_dir: PathBuf,
     /// Explicit filename; when None it is derived from headers, then URL.
     pub filename: Option<String>,
+    /// Connections per download (1..=32). Values above 32 are clamped.
     pub max_segments: usize,
     pub max_retries: u32,
-    /// Kilobits per second, None = unlimited. Enforced per download.
+    /// Kilobits per second, None = unlimited. Enforced per download and
+    /// shared by all of its connections.
     pub bandwidth_kbps: Option<u64>,
     pub referer: Option<String>,
     pub user_agent: Option<String>,
     /// If true, place the file in `<dir>/<Category>/` (see category.rs).
     pub organise_by_category: bool,
+    /// Optional SHA-256 (hex) the finished file must match. On a mismatch
+    /// the file is renamed to `<name>.sha256-mismatch` and the download
+    /// fails, so a corrupt file is never reported as completed.
+    pub expected_sha256: Option<String>,
+    /// Explicit yt-dlp / ffmpeg executables. When None they are looked up
+    /// next to the app (`tools\`), in the FetchForge data folder
+    /// (`bin\`) and on PATH; see tools.rs.
+    pub ytdlp_path: Option<PathBuf>,
+    pub ffmpeg_path: Option<PathBuf>,
+    /// Highest video height to pick for HLS / DASH / yt-dlp (None = best).
+    pub media_max_height: Option<u32>,
 }
 
 impl Default for DownloadOptions {
@@ -124,6 +138,10 @@ impl Default for DownloadOptions {
             referer: None,
             user_agent: None,
             organise_by_category: true,
+            expected_sha256: None,
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            media_max_height: None,
         }
     }
 }
@@ -142,7 +160,7 @@ pub enum StopReason {
     Cancelled,
 }
 
-fn client(opts: &DownloadOptions) -> Result<Client, String> {
+pub(crate) fn client(opts: &DownloadOptions) -> Result<Client, String> {
     Client::builder()
         .user_agent(
             opts.user_agent
@@ -234,7 +252,7 @@ fn probe_from_response(resp: reqwest::blocking::Response) -> Probe {
     }
 }
 
-fn http_error(code: u16) -> String {
+pub(crate) fn http_error(code: u16) -> String {
     match code {
         400 => "Server rejected the request (400)".to_string(),
         401 | 403 => "Access denied by the server (401/403). The link may need sign-in or may have expired.".to_string(),
@@ -246,7 +264,7 @@ fn http_error(code: u16) -> String {
     }
 }
 
-fn friendly_net_error(e: &reqwest::Error) -> String {
+pub(crate) fn friendly_net_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "Connection timed out".to_string()
     } else if e.is_connect() {
@@ -257,20 +275,20 @@ fn friendly_net_error(e: &reqwest::Error) -> String {
 }
 
 /// Throttle helper: sleep so average throughput stays under `kbps`.
-struct Limiter {
+pub(crate) struct Limiter {
     kbps: Option<u64>,
     window_start: Instant,
     window_bytes: u64,
 }
 impl Limiter {
-    fn new(kbps: Option<u64>) -> Self {
+    pub(crate) fn new(kbps: Option<u64>) -> Self {
         Self {
             kbps,
             window_start: Instant::now(),
             window_bytes: 0,
         }
     }
-    fn account(&mut self, n: usize) {
+    pub(crate) fn account(&mut self, n: usize) {
         let Some(kbps) = self.kbps else { return };
         if kbps == 0 {
             return;
@@ -311,6 +329,19 @@ fn check_stop(paused: &AtomicBool, cancelled: &AtomicBool) -> Result<(), StopRea
 /// Returns the final path on success, or `Err((message, StopReason))` on
 /// pause/cancel so the caller can persist state instead of marking failure.
 pub fn download(
+    opts: &DownloadOptions,
+    progress: &(dyn Fn(Progress) + Send + Sync),
+    paused: &AtomicBool,
+    cancelled: &AtomicBool,
+) -> Result<PathBuf, String> {
+    let path = download_http(opts, progress, paused, cancelled)?;
+    if let Some(expected) = &opts.expected_sha256 {
+        crate::integrity::verify_sha256_or_quarantine(&path, expected)?;
+    }
+    Ok(path)
+}
+
+fn download_http(
     opts: &DownloadOptions,
     progress: &(dyn Fn(Progress) + Send + Sync),
     paused: &AtomicBool,
@@ -365,6 +396,7 @@ pub fn download(
                     eprintln!("FetchForge: file changed on the server (ETag/Last-Modified no longer match). Restarting this download from the beginning instead of resuming, so the finished file will not mix old and new data.");
                     let _ = std::fs::remove_file(&part_path);
                     let _ = std::fs::remove_file(&sidecar);
+                    let _ = std::fs::remove_file(seg_checkpoint_path(&part_path));
                     existing = 0;
                 }
             }
@@ -375,15 +407,45 @@ pub fn download(
     } else {
         write_sidecar(&part_path, &probe);
     }
+
+    // Segmented resume (ported from Zing's segment checkpointing): a
+    // paused or interrupted multi-connection download continues every
+    // segment from the bytes that reached disk, instead of starting over.
+    // Only used when the pre-allocated part file has exactly the server's
+    // size and the checkpoint tiles that size with no gap or overlap.
+    if existing > 0 && probe.accept_ranges && opts.max_segments > 1 {
+        if let Some(t) = total {
+            if existing == t {
+                if let Some(plan) = load_seg_checkpoint(&part_path, &probe, t) {
+                    let r = download_segmented(
+                        opts,
+                        &probe,
+                        &final_path,
+                        &part_path,
+                        t,
+                        Some(plan),
+                        progress,
+                        paused,
+                        cancelled,
+                    );
+                    if r.is_ok() {
+                        let _ = std::fs::remove_file(sidecar_path(&part_path));
+                    }
+                    return r;
+                }
+            }
+        }
+    }
+    // No usable checkpoint: a stale one must never be applied later to a
+    // different partial file.
+    let _ = std::fs::remove_file(seg_checkpoint_path(&part_path));
     let resumable = probe.accept_ranges && total.is_some_and(|t| existing > 0 && existing < t);
 
-    // Segmented path: only for a FRESH download, when the server really
-    // supports ranges and the size is large enough to be worth splitting.
-    // A partial file is never resumed through the segmented path, because
-    // segment threads write out of order and a pre-allocated part file
-    // cannot be trusted as a contiguous prefix. Partial single-stream
-    // downloads resume via Range (below); partial segmented downloads are
-    // discarded and restarted cleanly, never resumed into a corrupt file.
+    // Fresh segmented download: only when the server really supports
+    // ranges and the size is large enough to be worth splitting. A
+    // partial file without a checkpoint is never resumed through the
+    // segmented path, because a pre-allocated part file cannot be
+    // trusted as a contiguous prefix.
     let use_segments = probe.accept_ranges
         && total.is_some_and(|t| t >= 1_048_576)
         && opts.max_segments > 1
@@ -396,6 +458,7 @@ pub fn download(
             &final_path,
             &part_path,
             total,
+            None,
             progress,
             paused,
             cancelled,
@@ -566,6 +629,94 @@ fn download_single_attempt(
     Ok(final_path.to_path_buf())
 }
 
+/// Checkpoint of a multi-connection download, saved next to the part
+/// file as `<part>.segments.json` every 500 ms and on pause.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SegCheckpoint {
+    version: u32,
+    total: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    /// (start, inclusive end, committed) per segment.
+    segments: Vec<(u64, u64, u64)>,
+}
+
+fn seg_checkpoint_path(part_path: &Path) -> PathBuf {
+    part_path.with_file_name(format!(
+        "{}.segments.json",
+        part_path.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+fn load_seg_checkpoint(part_path: &Path, probe: &Probe, total: u64) -> Option<Plan> {
+    let path = seg_checkpoint_path(part_path);
+    if std::fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let cp: SegCheckpoint = serde_json::from_str(&text).ok()?;
+    if cp.version != 1 || cp.total != total {
+        return None;
+    }
+    // Same rule as F06: only a value present on both sides and different
+    // means the server file changed.
+    if let (Some(o), Some(n)) = (&cp.etag, &probe.etag) {
+        if o != n {
+            return None;
+        }
+    }
+    if let (Some(o), Some(n)) = (&cp.last_modified, &probe.last_modified) {
+        if o != n {
+            return None;
+        }
+    }
+    Plan::from_checkpoint(total, &cp.segments)
+}
+
+fn save_seg_checkpoint(part_path: &Path, probe: &Probe, plan: &Plan) {
+    let cp = SegCheckpoint {
+        version: 1,
+        total: plan.total,
+        etag: probe.etag.clone(),
+        last_modified: probe.last_modified.clone(),
+        segments: plan.checkpoint(),
+    };
+    let Ok(text) = serde_json::to_string(&cp) else {
+        return;
+    };
+    let path = seg_checkpoint_path(part_path);
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    // Never write through a symlink (P02), and replace atomically so a
+    // crash mid-write leaves the previous checkpoint intact.
+    remove_symlink(&tmp);
+    remove_symlink(&path);
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn sentinel(reason: StopReason) -> String {
+    match reason {
+        StopReason::Paused => "__PAUSED__".to_string(),
+        StopReason::Cancelled => "__CANCELLED__".to_string(),
+    }
+}
+
+const ABORT: &str = "__ABORT__";
+
+/// Multi-connection download with dynamic work stealing and checkpointed
+/// resume (see segplan.rs). Between 2 and 32 connections, from
+/// `opts.max_segments`. Every segment response must be exactly the
+/// requested range (F01); any segment that still fails after its retries
+/// stops the whole download and removes the partial data, so a bad
+/// segment can never be marked completed.
 #[allow(clippy::too_many_arguments)]
 fn download_segmented(
     opts: &DownloadOptions,
@@ -573,65 +724,85 @@ fn download_segmented(
     final_path: &Path,
     part_path: &Path,
     total: u64,
+    resume: Option<Plan>,
     progress: &(dyn Fn(Progress) + Send + Sync),
     paused: &AtomicBool,
     cancelled: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    // Pre-allocate the part file so segment threads can seek safely.
+    let workers = opts.max_segments.clamp(2, 32);
     // P02: remove a pre-planted symlink first, or set_len would grow
     // the file the link points at (the segmented form of F07).
     remove_symlink(part_path);
-    {
-        let f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(part_path)
-            .map_err(|e| format!("Cannot write download file: {e}"))?;
-        f.set_len(total).map_err(|e| e.to_string())?;
-    }
-    let segments = opts.max_segments.clamp(2, 8);
-    let chunk_size = total.div_ceil(segments as u64);
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let started = Instant::now();
-    // Scoped threads: &AtomicBool is Send because AtomicBool is Sync, so
-    // pause/cancel flags set by the caller are visible to every segment.
-    // Aggregate progress: a reporter thread polls the shared downloaded
-    // counter every 100 ms and calls the progress callback, so the UI
-    // shows a rising total while segments run — not 0 until the end.
-    // The callback type is Send + Sync precisely so this thread can use it.
+    let plan = match resume {
+        Some(p) => {
+            let len = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+            if len != total {
+                return Err(format!(
+                    "Cannot resume: the partial file is {len} bytes, expected {total}. Retry to start again."
+                ));
+            }
+            eprintln!(
+                "FetchForge: resuming a {}-segment download from {} of {} bytes.",
+                p.segs.len(),
+                p.done_bytes(),
+                total
+            );
+            p
+        }
+        None => {
+            // Pre-allocate the part file so segment threads can seek safely.
+            let f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(part_path)
+                .map_err(|e| format!("Cannot write download file: {e}"))?;
+            f.set_len(total).map_err(|e| e.to_string())?;
+            Plan::new(total, workers)
+        }
+    };
+    let initial_done = plan.done_bytes();
+    let plan = Mutex::new(plan);
+    save_seg_checkpoint(part_path, probe, &plan.lock().unwrap());
+    let downloaded = AtomicU64::new(initial_done);
+    // One shared budget for all connections of this download.
+    let limiter = Mutex::new(Limiter::new(opts.bandwidth_kbps));
+    let abort = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
     let mut first_error: Option<String> = None;
-    let done = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
     std::thread::scope(|scope| {
-        let reporter_done = Arc::clone(&done);
-        let reporter_downloaded = Arc::clone(&downloaded);
-        let reporter = scope.spawn(move || {
-            let reporter_start = Instant::now();
-            while !reporter_done.load(Ordering::Relaxed) {
-                let dl = reporter_downloaded.load(Ordering::Relaxed);
-                let secs = reporter_start.elapsed().as_secs_f64().max(0.001);
+        // Aggregate progress every 100 ms and a checkpoint every 500 ms,
+        // so the UI shows a rising total while segments run and a crash
+        // loses at most half a second of progress.
+        let reporter = scope.spawn(|| {
+            let mut tick = 0u32;
+            while !done.load(Ordering::Relaxed) {
+                let dl = downloaded.load(Ordering::Relaxed);
+                let secs = started.elapsed().as_secs_f64().max(0.001);
                 progress(Progress {
                     downloaded: dl,
                     total: Some(total),
-                    bytes_per_sec: dl as f64 / secs,
+                    bytes_per_sec: dl.saturating_sub(initial_done) as f64 / secs,
                 });
+                tick += 1;
+                if tick.is_multiple_of(5) {
+                    let snapshot = plan.lock().unwrap().clone();
+                    save_seg_checkpoint(part_path, probe, &snapshot);
+                }
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
         let mut handles = Vec::new();
-        for i in 0..segments {
-            let start = i as u64 * chunk_size;
-            let end = ((i as u64 + 1) * chunk_size - 1).min(total - 1);
-            if start > end {
-                continue;
-            }
-            let opts_c = opts.clone();
-            let url = probe.final_url.clone();
-            let part = part_path.to_path_buf();
-            let dl = Arc::clone(&downloaded);
+        for w in 0..workers {
+            let plan = &plan;
+            let downloaded = &downloaded;
+            let limiter = &limiter;
+            let abort = &abort;
             handles.push(scope.spawn(move || {
                 segment_worker(
-                    &opts_c, &url, &part, start, end, total, &dl, paused, cancelled,
+                    w, opts, probe, part_path, total, plan, downloaded, limiter, paused,
+                    cancelled, abort,
                 )
             }));
         }
@@ -639,7 +810,7 @@ fn download_segmented(
             match h.join() {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    if first_error.is_none() {
+                    if first_error.is_none() && e != "__PAUSED__" && e != "__CANCELLED__" {
                         first_error = Some(e);
                     }
                 }
@@ -653,39 +824,45 @@ fn download_segmented(
         done.store(true, Ordering::Relaxed);
         let _ = reporter.join();
     });
+    let plan = plan.into_inner().unwrap_or_else(|p| p.into_inner());
     if cancelled.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(part_path);
+        let _ = std::fs::remove_file(seg_checkpoint_path(part_path));
         return Err("__CANCELLED__".to_string());
-    }
-    if paused.load(Ordering::Relaxed) {
-        return Err("__PAUSED__".to_string());
     }
     if let Some(e) = first_error {
         // F01 (Q5, strict): a bad segment must not leave partial data
         // that could later be mistaken for a good download. The part
-        // file is removed; the download is never marked Completed.
+        // file and its checkpoint are removed; never marked Completed.
         let _ = std::fs::remove_file(part_path);
+        let _ = std::fs::remove_file(seg_checkpoint_path(part_path));
         return Err(e);
     }
+    if paused.load(Ordering::Relaxed) && !plan.is_complete() {
+        save_seg_checkpoint(part_path, probe, &plan);
+        return Err("__PAUSED__".to_string());
+    }
     let actual = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
-    if actual != total {
+    if !plan.is_complete() || actual != total {
         let _ = std::fs::remove_file(part_path);
+        let _ = std::fs::remove_file(seg_checkpoint_path(part_path));
         return Err(format!(
-            "Incomplete download: got {actual} bytes, expected {total}"
+            "Incomplete download: got {} of {total} bytes in the segments",
+            plan.done_bytes()
         ));
     }
     let secs = started.elapsed().as_secs_f64().max(0.001);
     progress(Progress {
         downloaded: total,
         total: Some(total),
-        bytes_per_sec: total as f64 / secs,
+        bytes_per_sec: (total - initial_done) as f64 / secs,
     });
     std::fs::rename(part_path, final_path)
         .map_err(|e| format!("Could not finish download: {e}"))?;
+    let _ = std::fs::remove_file(seg_checkpoint_path(part_path));
     Ok(final_path.to_path_buf())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let rest = value.trim().strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
@@ -693,51 +870,106 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     Some((s.parse().ok()?, e.parse().ok()?, total.parse().ok()?))
 }
 
+/// One connection: claim a segment (or steal half of the slowest one),
+/// download it, repeat until no work is left.
 #[allow(clippy::too_many_arguments)]
 fn segment_worker(
+    worker: usize,
     opts: &DownloadOptions,
-    url: &str,
+    probe: &Probe,
     part_path: &Path,
-    start: u64,
-    end: u64,
     total: u64,
+    plan: &Mutex<Plan>,
     downloaded: &AtomicU64,
+    limiter: &Mutex<Limiter>,
     paused: &AtomicBool,
     cancelled: &AtomicBool,
+    abort: &AtomicBool,
 ) -> Result<(), String> {
-    // F01 (Q5, strict): retry a bad segment with the existing retry
-    // logic (same backoff as single-stream). A pause/cancel is never
-    // retried; it returns immediately.
-    let mut last_err = String::new();
-    for attempt in 0..=opts.max_retries {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_secs(1 << attempt.min(4)));
+    let c = client(opts)?;
+    // P02: a segment worker must never write through a symlink planted
+    // mid-download. Removing it here would corrupt the other segments,
+    // so fail instead; the caller deletes the part file on any error.
+    if std::fs::symlink_metadata(part_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        abort.store(true, Ordering::Relaxed);
+        return Err(
+            "Download stopped: a symlink was found at the partial file, so no data was written through it."
+                .to_string(),
+        );
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(part_path)
+        .map_err(|e| format!("Cannot write segment: {e}"))?;
+    loop {
+        if abort.load(Ordering::Relaxed) {
+            return Ok(());
         }
-        match segment_worker_attempt(
-            opts, url, part_path, start, end, total, downloaded, paused, cancelled,
-        ) {
-            Ok(()) => return Ok(()),
-            Err(e) if e == "__PAUSED__" || e == "__CANCELLED__" => return Err(e),
-            Err(e) => last_err = e,
+        check_stop(paused, cancelled).map_err(sentinel)?;
+        let idx = match plan.lock().unwrap().claim(worker) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        let mut last_err = String::new();
+        let mut finished = false;
+        for attempt in 0..=opts.max_retries {
+            if attempt > 0 {
+                plan.lock().unwrap().rewind(idx);
+                std::thread::sleep(Duration::from_secs(1 << attempt.min(4)));
+            }
+            match fetch_segment(
+                &c, opts, probe, &mut file, total, idx, plan, downloaded, limiter, paused,
+                cancelled, abort,
+            ) {
+                Ok(()) => {
+                    finished = true;
+                    break;
+                }
+                Err(e) if e == ABORT => return Ok(()),
+                Err(e) if e == "__PAUSED__" || e == "__CANCELLED__" => {
+                    plan.lock().unwrap().rewind(idx);
+                    return Err(e);
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        if !finished {
+            abort.store(true, Ordering::Relaxed);
+            return Err(last_err);
         }
     }
-    Err(last_err)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn segment_worker_attempt(
+fn fetch_segment(
+    c: &Client,
     opts: &DownloadOptions,
-    url: &str,
-    part_path: &Path,
-    start: u64,
-    end: u64,
+    probe: &Probe,
+    file: &mut std::fs::File,
     total: u64,
+    idx: usize,
+    plan: &Mutex<Plan>,
     downloaded: &AtomicU64,
+    limiter: &Mutex<Limiter>,
     paused: &AtomicBool,
     cancelled: &AtomicBool,
+    abort: &AtomicBool,
 ) -> Result<(), String> {
-    let c = client(opts)?;
-    let mut req = c.get(url).header(RANGE, format!("bytes={start}-{end}"));
+    let (start, end) = plan.lock().unwrap().range(idx);
+    if start > end {
+        return Ok(());
+    }
+    let mut req = c
+        .get(&probe.final_url)
+        .header(RANGE, format!("bytes={start}-{end}"));
+    // If-Range with a strong ETag: if the file changed, the server sends
+    // 200 instead of 206 and this segment fails instead of mixing data.
+    if let Some(etag) = probe.etag.as_deref().filter(|e| !e.starts_with("W/")) {
+        req = req.header("If-Range", etag.to_string());
+    }
     if let Some(r) = &opts.referer {
         req = req.header("Referer", r.clone());
     }
@@ -768,78 +1000,55 @@ fn segment_worker_attempt(
         ));
     }
     let has_length = resp.headers().contains_key("content-length");
-    // P02: a segment worker must never write through a symlink planted
-    // mid-download. Removing it here would corrupt the other segments,
-    // so fail this segment instead; the segmented caller deletes the
-    // part file on any segment error.
-    if std::fs::symlink_metadata(part_path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err(
-            "Download stopped: a symlink was found at the partial file, so no data was written through it."
-                .to_string(),
-        );
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .open(part_path)
-        .map_err(|e| format!("Cannot write segment: {e}"))?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|e| e.to_string())?;
-    let mut limiter = Limiter::new(opts.bandwidth_kbps.map(|k| k / 4).filter(|k| *k > 0));
     let expected = end - start + 1;
-    let mut remaining = expected;
-    let mut written: u64 = 0;
-    let mut buf = [0u8; 64 * 1024];
-    let result: Result<(), String> = (|| {
-        loop {
-            if remaining == 0 {
-                break;
-            }
-            check_stop(paused, cancelled).map_err(|r| match r {
-                StopReason::Paused => "__PAUSED__".to_string(),
-                StopReason::Cancelled => "__CANCELLED__".to_string(),
-            })?;
-            let want = (remaining as usize).min(buf.len());
-            match resp.read(&mut buf[..want]) {
-                Ok(0) => {
-                    return Err(format!(
-                        "Server sent only {} bytes for part {start}-{end} (expected {expected}). The download was stopped and the partial file was removed, so it will not be marked as completed.",
-                        expected - remaining
-                    ));
-                }
-                Ok(n) => {
-                    limiter.account(n);
-                    file.write_all(&buf[..n])
-                        .map_err(|e| format!("Write failed: {e}"))?;
-                    downloaded.fetch_add(n as u64, Ordering::Relaxed);
-                    written += n as u64;
-                    remaining -= n as u64;
-                }
-                Err(e) => return Err(format!("Read failed: {e}")),
-            }
+    let mut received: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    while received < expected {
+        if abort.load(Ordering::Relaxed) {
+            return Err(ABORT.to_string());
         }
-        // If the server declared a length, one more read must be EOF;
-        // extra bytes mean the server sent more than the segment.
-        if has_length {
-            match resp.read(&mut buf) {
-                Ok(0) => {}
-                Ok(_) => {
-                    return Err(format!(
-                        "Server sent extra data for part {start}-{end} (more than {expected} bytes). The download was stopped and the partial file was removed, so it will not be marked as completed."
-                    ));
-                }
-                Err(e) => return Err(format!("Read failed: {e}")),
+        check_stop(paused, cancelled).map_err(sentinel)?;
+        let want = ((expected - received) as usize).min(buf.len());
+        let n = match resp.read(&mut buf[..want]) {
+            Ok(0) => {
+                return Err(format!(
+                    "Server sent only {received} bytes for part {start}-{end} (expected {expected}). The download was stopped and the partial file was removed, so it will not be marked as completed."
+                ));
             }
+            Ok(n) => n as u64,
+            Err(e) => return Err(format!("Read failed: {e}")),
+        };
+        received += n;
+        let (off, allowed) = plan.lock().unwrap().reserve(idx, n);
+        if allowed > 0 {
+            limiter.lock().unwrap().account(allowed as usize);
+            file.seek(SeekFrom::Start(off))
+                .map_err(|e| format!("Write failed: {e}"))?;
+            file.write_all(&buf[..allowed as usize])
+                .map_err(|e| format!("Write failed: {e}"))?;
+            plan.lock().unwrap().commit(idx, off + allowed);
+            downloaded.fetch_add(allowed, Ordering::Relaxed);
         }
-        Ok(())
-    })();
-    if result.is_err() && written > 0 {
-        // Undo this attempt's progress so a retry starts counting cleanly.
-        downloaded.fetch_sub(written, Ordering::Relaxed);
+        if allowed < n {
+            // Another connection took over the tail of this segment
+            // (work stealing). Everything up to the new end is written.
+            return Ok(());
+        }
     }
-    result
+    // If the server declared a length, one more read must be EOF;
+    // extra bytes mean the server sent more than the segment.
+    if has_length {
+        match resp.read(&mut buf) {
+            Ok(0) => {}
+            Ok(_) => {
+                return Err(format!(
+                    "Server sent extra data for part {start}-{end} (more than {expected} bytes). The download was stopped and the partial file was removed, so it will not be marked as completed."
+                ));
+            }
+            Err(e) => return Err(format!("Read failed: {e}")),
+        }
+    }
+    Ok(())
 }
 
 /// Decode a `__PAUSED__` / `__CANCELLED__` sentinel into a StopReason.

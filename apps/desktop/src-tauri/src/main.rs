@@ -9,8 +9,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use fetchforge_engine::{
-    category_for_filename, download, generate_download_id, probe, sanitize_filename, stop_reason, DownloadOptions,
-    DownloadRecord, Status, Store,
+    finish_record, plan_add, run_record, stop_reason, DownloadOptions, DownloadRecord, Status,
+    Store,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -138,6 +138,40 @@ fn list_downloads(state: tauri::State<Arc<State>>) -> Vec<DownloadRecord> {
     store.all().into_iter().cloned().collect()
 }
 
+/// Engine options for the app. Reads the optional fields the bridge
+/// also uses from `settings.json` in the shared data folder, so a tool
+/// path or connection count set there applies to both. Missing or
+/// invalid fields fall back to defaults.
+fn base_options(state: &State) -> DownloadOptions {
+    let mut o = DownloadOptions {
+        destination_dir: state.download_dir.clone(),
+        max_segments: 8,
+        max_retries: 3,
+        organise_by_category: true,
+        ..Default::default()
+    };
+    let v: serde_json::Value = std::fs::read_to_string(state.data_dir.join("settings.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(n) = v.get("max_segments").and_then(|x| x.as_u64()) {
+        o.max_segments = (n as usize).clamp(1, 32);
+    }
+    if let Some(n) = v.get("bandwidth_kbps").and_then(|x| x.as_u64()) {
+        o.bandwidth_kbps = Some(n);
+    }
+    if let Some(p) = v.get("ytdlp_path").and_then(|x| x.as_str()).filter(|p| !p.trim().is_empty()) {
+        o.ytdlp_path = Some(PathBuf::from(p.trim()));
+    }
+    if let Some(p) = v.get("ffmpeg_path").and_then(|x| x.as_str()).filter(|p| !p.trim().is_empty()) {
+        o.ffmpeg_path = Some(PathBuf::from(p.trim()));
+    }
+    if let Some(h) = v.get("media_max_height").and_then(|x| x.as_u64()).filter(|h| *h > 0 && *h <= 10_000) {
+        o.media_max_height = Some(h as u32);
+    }
+    o
+}
+
 // Async so the blocking probe runs on Tauri's async runtime instead of
 // the IPC thread: a slow probe used to freeze the whole UI.
 #[tauri::command]
@@ -145,67 +179,27 @@ async fn add_download(
     state: tauri::State<'_, Arc<State>>,
     url: String,
     filename: Option<String>,
+    sha256: Option<String>,
 ) -> Result<DownloadRecord, String> {
-    let clean = fetchforge_engine::validate_url(&url)?;
-    let probe_opts = DownloadOptions {
-        url: clean.clone(),
-        ..Default::default()
-    };
-    // A web page is not a downloadable file: a YouTube watch page (or
-    // any HTML page) would otherwise be saved as a useless file named
-    // after the URL path. Refuse it here so the probe-error branch
-    // below records a Failed row with this reason.
-    let probe_result = probe(&probe_opts).and_then(|p| {
-        if p.content_type
-            .as_deref()
-            .is_some_and(|ct| ct.starts_with("text/html"))
-        {
-            Err("This link is a web page, not a downloadable file. FetchForge downloads direct file links; video pages such as YouTube are not supported yet.".to_string())
-        } else {
-            Ok(p)
-        }
-    });
-    let (filename, total, resumable) = match probe_result {
-        Ok(p) => (
-            filename
-                .as_deref()
-                .map(sanitize_filename)
-                .or(p.filename.as_deref().map(sanitize_filename))
-                .unwrap_or_else(|| "download".to_string()),
-            p.content_length,
-            p.accept_ranges,
-        ),
-        Err(e) => {
-            let rec = DownloadRecord {
-                id: generate_download_id(),
-                url: clean,
-                filename: filename.unwrap_or_else(|| "download".to_string()),
-                destination: state.download_dir.to_string_lossy().to_string(),
-                category: "Other".to_string(),
-                status: Status::Failed,
-                total_bytes: None,
-                downloaded_bytes: 0,
-                resumable: false,
-                error: Some(e),
-                created_unix: now_unix(),
-                updated_unix: now_unix(),
-            };
-            state.store.lock().unwrap().upsert(rec.clone());
-            let _ = state.store.lock().unwrap().save();
-            return Ok(rec);
-        }
-    };
+    // plan_add probes the link, routes .m3u8 / .mpd streams and video
+    // pages (yt-dlp) to the media engine, and turns a dead link into a
+    // Failed record with the reason (same rules as the bridge).
+    let rec = plan_add(&url, filename, sha256, &base_options(&state))?;
+    if rec.status == Status::Failed {
+        let mut store = state.store.lock().unwrap();
+        store.upsert(rec.clone());
+        let _ = store.save();
+        return Ok(rec);
+    }
     // Same idempotent-add rule as the bridge: an already-active job for
     // the same URL + filename is returned, never duplicated (two workers
-    // would share one .part path and corrupt each other). This check
-    // runs before `clean` is moved into the new record below, so the
-    // same value is never used after a move (E0382 fix).
+    // would share one .part path and corrupt each other).
     {
         let store = state.store.lock().unwrap();
         for existing in store.all() {
-            if existing.url == clean
-                && existing.filename == filename
-                && existing.destination == state.download_dir.to_string_lossy().to_string()
+            if existing.url == rec.url
+                && existing.filename == rec.filename
+                && existing.destination == rec.destination
                 && (existing.status == Status::Queued
                     || existing.status == Status::Downloading)
             {
@@ -213,21 +207,7 @@ async fn add_download(
             }
         }
     }
-    let id = generate_download_id();
-    let rec = DownloadRecord {
-        id: id.clone(),
-        url: clean,
-        filename: filename.clone(),
-        destination: state.download_dir.to_string_lossy().to_string(),
-        category: category_for_filename(&filename).to_string(),
-        status: Status::Queued,
-        total_bytes: total,
-        downloaded_bytes: 0,
-        resumable,
-        error: None,
-        created_unix: now_unix(),
-        updated_unix: now_unix(),
-    };
+    let id = rec.id.clone();
     {
         let mut store = state.store.lock().unwrap();
         store.upsert(rec.clone());
@@ -251,6 +231,7 @@ fn set_status(state: &Arc<State>, id: &str, status: Status, error: Option<String
     let mut store = state.store.lock().unwrap();
     if let Some(mut r) = store.get(id).cloned() {
         r.status = status;
+        r.speed_bps = 0;
         if let Some(e) = error {
             r.error = Some(e);
         }
@@ -266,35 +247,39 @@ fn run_download(state: &Arc<State>, id: &str, job: &Job) {
         None => return,
     };
     set_status(state, id, Status::Downloading, None);
-    let opts = DownloadOptions {
-        url: rec.url.clone(),
-        destination_dir: state.download_dir.clone(),
-        filename: Some(rec.filename.clone()),
-        max_segments: 4,
-        max_retries: 3,
-        bandwidth_kbps: None,
-        referer: None,
-        user_agent: None,
-        organise_by_category: true,
-    };
+    let base = base_options(state);
     let id2 = id.to_string();
     let state2 = Arc::clone(state);
+    let last_save = Mutex::new(std::time::Instant::now());
     let progress = move |p: fetchforge_engine::Progress| {
         let mut store = state2.store.lock().unwrap();
         if let Some(mut r) = store.get(&id2).cloned() {
             r.downloaded_bytes = p.downloaded;
             r.total_bytes = p.total.or(r.total_bytes);
+            r.speed_bps = p.bytes_per_sec.max(0.0) as u64;
             r.updated_unix = now_unix();
             store.upsert(r);
-            let _ = store.save();
+            // With up to 32 connections, save at most every 500 ms.
+            let mut last = last_save.lock().unwrap();
+            if last.elapsed() >= std::time::Duration::from_millis(500) {
+                *last = std::time::Instant::now();
+                let _ = store.save();
+            }
         }
     };
-    match download(&opts, &progress, &job.paused, &job.cancelled) {
+    match run_record(&rec, &base, &progress, &job.paused, &job.cancelled) {
         Ok(final_path) => {
+            let mut done = rec.clone();
+            finish_record(&mut done, &final_path);
             let mut store = state.store.lock().unwrap();
             if let Some(mut r) = store.get(id).cloned() {
-                r.status = Status::Completed;
-                r.destination = final_path.to_string_lossy().to_string();
+                r.status = done.status;
+                r.destination = done.destination;
+                r.filename = done.filename;
+                r.total_bytes = done.total_bytes;
+                r.downloaded_bytes = done.downloaded_bytes;
+                r.sha256 = done.sha256;
+                r.speed_bps = 0;
                 r.error = None;
                 r.updated_unix = now_unix();
                 store.upsert(r);

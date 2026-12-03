@@ -56,3 +56,68 @@ document.getElementById("send").onclick = async () => {
   status.textContent = r && r.ok ? "Sent (or fell back to browser download)." : "Could not send. Is the link http/https?";
 };
 refresh();
+
+// Media detection: list HLS / DASH streams seen on the active tab.
+const MEDIA_PERMS = { permissions: ["webRequest"], origins: ["<all_urls>"] };
+function requestMediaPerms() {
+  if (isFirefox) return api.permissions.request(MEDIA_PERMS);
+  return new Promise((resolve) => api.permissions.request(MEDIA_PERMS, resolve));
+}
+function removeMediaPerms() {
+  if (isFirefox) return api.permissions.remove(MEDIA_PERMS);
+  return new Promise((resolve) => api.permissions.remove(MEDIA_PERMS, resolve));
+}
+async function activeTab() {
+  const q = { active: true, currentWindow: true };
+  const tabs = isFirefox ? await api.tabs.query(q) : await new Promise((r) => api.tabs.query(q, r));
+  return tabs && tabs[0];
+}
+async function showMedia() {
+  const box = document.getElementById("media");
+  const detect = document.getElementById("detect");
+  box.textContent = "";
+  const tab = await activeTab();
+  if (!tab) return;
+  const r = await sendMessage({ type: "listMedia", tabId: tab.id });
+  detect.checked = !!(r && r.enabled);
+  const media = (r && r.media) || [];
+  if (detect.checked && media.length === 0) {
+    const p = document.createElement("p");
+    p.textContent = "No streams seen on this tab yet. Start the video, then reopen this popup.";
+    box.appendChild(p);
+  }
+  for (const m of media.slice().reverse()) {
+    const b = document.createElement("button");
+    let label = m.url;
+    try { const u = new URL(m.url); label = u.hostname + u.pathname.slice(-40); } catch (_) {}
+    b.textContent = "Download " + m.kind + ": " + label;
+    b.title = m.url;
+    b.onclick = async () => {
+      const res = await sendMessage({ type: "sendToApp", url: m.url });
+      status.textContent = res && res.ok ? "Sent to FetchForge." : "FetchForge is not reachable.";
+    };
+    box.appendChild(b);
+  }
+}
+document.getElementById("detect").onchange = async (e) => {
+  // Permission prompts must come straight from the user's click.
+  if (e.target.checked) {
+    const ok = await requestMediaPerms();
+    if (!ok) e.target.checked = false;
+  } else {
+    await removeMediaPerms();
+  }
+  showMedia();
+};
+document.getElementById("sendPage").onclick = async () => {
+  const tab = await activeTab();
+  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+    status.textContent = "This tab is not a web page FetchForge can open.";
+    return;
+  }
+  const r = await sendMessage({ type: "sendToApp", url: tab.url });
+  status.textContent = r && r.ok
+    ? "Sent. The app uses yt-dlp for video pages; see the app if it reports that yt-dlp is missing."
+    : "FetchForge is not reachable.";
+};
+showMedia();
